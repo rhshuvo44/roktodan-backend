@@ -20,7 +20,9 @@
 6. [Database](#6-database)
 7. [Docker deployment (corrected)](#7-docker-deployment-corrected-config)
 8. [Reverse proxy & TLS](#8-reverse-proxy--tls)
-9. [Platform alternatives](#9-platform-alternatives)
+9. [Backend — Vercel + Alternative Hosting](#9-backend--vercel--alternative-hosting)
+   - [Option A: Vercel (serverless)](#option-a-vercel-serverless)
+   - [Option B: Render / Railway](#option-b-render--railway)
 10. [API reference (live endpoints)](#10-api-reference-live-endpoints-only)
 11. [Tests & verification](#11-tests--verification)
 12. [CI/CD](#12-cicd)
@@ -403,14 +405,335 @@ Enable with `sudo certbot --nginx -d api.example.com` (issues the cert and can i
 
 ---
 
-## 9. Platform alternatives
+## 9. Backend — Vercel + Alternative Hosting
 
-| Target | How |
+Two deployment approaches are documented: **Option A — Vercel** (serverless
+functions wrapping the existing Express app) and **Option B — Render /
+Railway** (traditional long-running Node.js servers, §9.2). Both keep the same
+architecture (§2), environment contract (§4), and database (§6) — only the
+hosting/runtime layer differs.
+
+> **Reality check before choosing Option A:** this codebase was written for a
+> long-running server (`src/server.ts` calls `app.listen()`), and a traditional
+> persistent Express server does **not** work unchanged on Vercel. The good
+> news is that `src/app.ts` already exports the configured app without binding
+> a port, so adaptation is minimal — an `api/index.ts` re-export adapter is
+> added **only if required** by the chosen Vercel runtime (§9.1.1); the existing
+> entry point is not modified. Meaningful work is on the database side
+> (§9.1.3–§9.1.5: Prisma generate, pooled connections, per-instance caveats),
+> which does not exist in the repo today. Option A becomes viable only after
+> those are implemented and the pooled-`DATABASE_URL` prerequisite is met; the
+> previous "serverless not recommended" caution is now expressed as concrete
+> prerequisites (§9.1.5) rather than a blanket verdict. Where the two options
+> conflict on operational detail, follow the option you actually deploy.
+
+### Option A: Vercel (serverless)
+
+**How it works:** Vercel runs code as serverless **Functions** — one invocation
+per request, scaling to zero when idle. Express is not run with `listen()`
+serverlessly; the existing Express app (`src/app.ts` default export) is
+exported from an entry file under `api/` and Vercel invokes it per request. A
+`vercel.json` **rewrite** routes every `/api/*` path to that single function,
+so the mounted routers in `src/app.ts` (`/api/v1/auth`, `/api/v1/health`)
+handle the request exactly as they do under Docker — no route code changes.
+**Do not assume the `src/server.ts` listening bootstrap works unchanged on
+Vercel:** it stays reserved for local/Docker/Option B, and the Express entry
+point is adapted only if the chosen Vercel runtime requires an exported
+handler (§9.1.1) — which it does, but as a thin adapter, not a rewrite.
+
+#### 9.1.1 Entry point (serverless function)
+
+**Adapt the Express entry point only if required.** `src/app.ts` already
+exports the fully configured Express app (`export default app`) without
+binding a port, and `src/server.ts` (the `app.listen()` bootstrap) remains
+unchanged for local/Docker/Option B. Vercel's Node.js runtime only needs an
+exported `(req, res)` handler at a discoverable location, so the minimal
+adaptation — only if/when you choose Option A — is a thin new adapter file
+that re-exports the existing app. Nothing in `src/app.ts`, `src/server.ts`,
+or the routes changes:
+
+```ts
+// api/index.ts — Vercel serverless entry point (new file; add only for Option A)
+import app from '../src/app';
+export default app;
+```
+
+- **Only if required:** if a future Vercel runtime/build mode ever invokes
+  `src/app.ts` directly, drop this file — the adapter exists solely to satisfy
+  Vercel's file-based function discovery. Do not instrument or fork the app
+  for serverless; the adapter is a re-export, not a wrapper.
+- **Never call `app.listen()` here.** Importing the app runs
+  `src/config/env.ts` validation and `setupSecurity()` (`helmet` + `cors()`
+  + in-memory rate limiter) at module load — that is expected, and it is the
+  cost counted in the cold-start caveat (§9.1.5).
+
+#### 9.1.2 Routing and function configuration (`vercel.json`)
+
+Create `vercel.json` at the repository root:
+
+```json
+{
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" }
+  ],
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 30,
+      "memory": 1024
+    }
+  },
+  "regions": ["<region-near-database>"]
+}
+```
+
+- **Rewrites:** every `/api/*` request is rewritten to the single
+  `api/index.ts` function; Express then does its normal versioned routing.
+  The destination must match the entry file (`/api/index` for `api/index.ts`).
+  Current Vercel configuration replaces the legacy `builds`/`routes` style —
+  do not copy old blog-post configs that use them.
+- **`functions`:** sets the function's max execution duration and memory.
+  `maxDuration: 30` comfortably covers OTP/JWT request handling; raise it
+  only with a plan reason (platform ceilings and plan limits apply — verify
+  against current Vercel docs at deploy time). Explicit values beat silent
+  defaults.
+- **`regions`:** pin the function region **close to the PostgreSQL instance**
+  (the default `iad1` adds latency to every query if the database is
+  elsewhere). Put DB and functions in the same region.
+- File-based routing in `/api` also exists, but the single-entry + rewrite
+  pattern above is preferred here: one function, zero duplicated route
+  definitions, and the existing Express routers stay the single source of
+  truth.
+
+#### 9.1.3 Build (Prisma client generation)
+
+A serverless function needs the generated Prisma client bundled with the code.
+The repo's `build` script (`tsc`) does **not** generate it, and the
+`@prisma/client` devDependency problem (blocker B2, §1.3) would break the
+function bundle. Before the first Vercel deploy:
+
+1. Move `@prisma/client` to `dependencies` (same fix as §7.1 Fix 1).
+2. Override the build command (Project Settings → Build, or `buildCommand` in
+   `vercel.json`) to:
+
+   ```bash
+   npx prisma generate && npm run build
+   ```
+
+   `npm run build` still emits `dist/` (used by Option B); the function entry
+   `api/index.ts` is compiled by Vercel's own TypeScript handling. If the
+   build fails on `api/index.ts`, check that `tsconfig.json` includes it
+   (its current `include: ["**/*.ts"]` already does).
+
+#### 9.1.4 Environment variables and database
+
+Set the §4 variables in **Project Settings → Environment Variables**
+(Production **and** Preview scopes; never commit them):
+
+| Variable | Vercel value |
 |---|---|
-| **Docker + VPS (recommended self-host)** | §7 compose + §8 Caddy/Nginx on one host. Simplest ops story for this API's size |
-| **Render / Railway / Fly.io** | Build the corrected Dockerfile (§7.1). Set `DATABASE_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `NODE_ENV=production` as secrets; expose `5000` (or honors your `PORT`); run `prisma migrate deploy` as the release command (§6.3); use the platform's managed Postgres (direct URL for migrations, pooled URL for the app if offered) and platform TLS |
-| **Bare-metal Node (no Docker)** | Node 20 + local/managed PG16 → `npm ci --legacy-peer-deps` (full install, incl. devDeps for `prisma`), `npx prisma generate && npx prisma migrate deploy`, `npm run build`, run `node dist/server.js` under systemd or PM2 with `NODE_ENV=production` and the §4 env in an `EnvironmentFile` (`chmod 600`). Put §8 in front |
-| **Serverless** | **Not recommended today:** the Prisma connection is a direct per-process PG connection (no pooler configured), startup validates env at import time, and there is no graceful shutdown. Revisit only behind a pooled `DATABASE_URL` (§6) |
+| `DATABASE_URL` | **Pooled** connection URL for the function runtime (§9.1.5) — transaction-mode pooling (PgBouncer-style) for serverless. The direct URL is used only by the migration step (§9.1.6) |
+| `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` | Same strong secrets as §4.3 — copy values, don't regenerate per platform (rotation invalidates every session) |
+| `NODE_ENV` | `production` |
+| `PORT` | Not used — serverless functions don't bind ports (leave unset) |
+
+The database itself is **not** hosted by Vercel: use a managed PostgreSQL
+reachable from the function region (the pooled/direct URL pair in §6.3
+applies unchanged).
+
+#### 9.1.5 Serverless limitations, connection pooling & database considerations
+
+> **Do not assume a traditional persistent Express server works unchanged on
+> Vercel.** Option A is a request/response function model: no long-lived
+> process, no `listen()` socket of your own, no guaranteed warm state between
+> invocations. The adapters above make the *code* run; the items below are the
+> runtime/database consequences you must accept or fix first. **Ensure OTP,
+> JWT, Prisma, and the API routes are verified on the serverless deployment
+> (§9.1.6 smoke step) before sending real traffic.**
+
+1. **Connection pooling — required.** The current
+   `src/infrastructure/database/prisma.ts` constructs one `PrismaClient`
+   (via `@prisma/adapter-pg` + `pg`) with a **direct** per-process connection
+   string. Under serverless concurrency each instance opens its own pool and
+   the database's `max_connections` is exhausted quickly. Two fixes, both
+   expected before go-live, beyond the adapter: (a) point `DATABASE_URL` at
+   a transaction-mode **pooler** (PgBouncer-style, §9.1.4), and (b) cache one
+   `PrismaClient` on `globalThis` in `prisma.ts` so warm invocations reuse
+   it instead of constructing new clients per invocation. Migrations never
+   use the pooled URL — §9.1.6 keeps them on the direct URL (§6.3).
+2. **Prisma in serverless specifically.** `prisma generate` must run at build
+   (§9.1.3) and `@prisma/client` must move to `dependencies` (B2), because
+   the generated client is bundled into the function. Prisma's engine/binary
+   footprint is the usual cold-start and bundle-size risk here: keep
+   deployment payload lean, avoid importing the whole client graph into
+   paths that don't need it, and verify the first deployed bundle actually
+   bundles the generated client (a missing `.prisma` output surfaces as a
+   runtime import error, not a build error).
+3. **In-memory rate limiting is per-instance, not global.**
+   `setupSecurity()` (`helmet` + open `cors()` + `express-rate-limit`,
+   100 req/15 min/IP) keeps counts in process memory. With many concurrent
+   function instances an attacker effectively gets that budget **per
+   instance**, and OTP endpoints have no per-route limits (B7). Expected
+   before public traffic: a shared-store limiter (Redis/Upstash) behind the
+   existing limiter slot, plus per-route OTP limits — a prerequisite for
+   Option A, not an optional extra.
+4. **Pino pretty transport is wrong for serverless logs.** `logger.ts` always
+   uses `pino-pretty` (dev-oriented, writes ANSI/pretty lines). In
+   production mode emit JSON to stdout so Vercel's log stream captures
+   structured lines (§8.3/§15 already track this; mandatory under Option A).
+   Never log OTP codes, tokens, or `DATABASE_URL` in any mode.
+5. **Cold starts & lifetime.** First invocation after idle pays module load:
+   env validation, middleware setup, Prisma client init, and TLS+auth to the
+   database. Expect noticeably slower first responses and no state carried
+   between invocations beyond what you store in the database/pooler. Keep the
+   DB in-region (§9.1.2) to bound this.
+6. **No graceful shutdown / no persistent background work.** There are no
+   servers to drain, no cron/workers, and no in-process queues in this
+   codebase today; nothing in the live API needs long-lived connections, so
+   stateless OTP/JWT/Prisma request handling fits — provided items 1–3 are
+   done. Response-scoped `waitUntil`-style work is out of scope unless a
+   future feature truly needs it.
+7. **Function limits.** Requests are bounded by `maxDuration`, payload size,
+   memory, and plan execution limits (§9.1.2 sets 30s/1024MB). Current
+   endpoints are small JSON calls, so this is a non-issue at current scope;
+   re-check before adding uploads, large exports, or report generation.
+
+#### 9.1.6 Deploy, migrations, and rollback (Option A)
+
+1. **Connect / import:** Vercel dashboard → **Add New → Project → Import**
+   this repository; Root Directory `.`; framework **Other/Node.js** (the
+   `api/` entry + `vercel.json` above are detected automatically). Apply
+   §9.1.3 build command and §9.1.4 variables before the first deploy.
+2. **Attach the domain:** Project Settings → Domains (§8 covers TLS for
+   Option B; on Vercel HTTPS is automatic once DNS points at the project).
+   Record the resulting API hostname consistent with the web app's
+   `NEXT_PUBLIC_API_URL` (web runbook §1.6).
+3. **Migrations are a separate release step — never a build step.** Run
+   `npx prisma migrate deploy` with the **direct** (non-pooled)
+   `DATABASE_URL` per the §6.3 sequence (backup → migrate → deploy → smoke),
+   mirroring §7.3. The `prisma` CLI is a devDependency and is not bundled
+   into the function.
+4. **Rollback:** promote the previous production deployment in the Vercel
+   dashboard (same pattern as the web runbook §1.9) or redeploy the previous
+   commit. As always, code rollback does not roll back schema — follow §14.
+5. **Smoke-test OTP, JWT, Prisma, and the API routes on the serverless
+   deployment before real traffic** (mirror §11, against the Vercel URL):
+   `GET /api/v1/health` → request OTP → OTP SMS arrives (backend B1 must be
+   fixed — `DevSmsProvider` drops codes in production) → verify → protected
+   `GET /api/v1/auth/me` with the access token → refresh rotation → logout.
+   If OTP cannot be delivered in the serverless environment, Option A is not
+   live-capable regardless of build success.
+
+### Option B: Render / Railway
+
+Traditional Node.js hosting: the codebase's native shape — one (or more)
+long-running processes running `app.listen()` from `src/server.ts`. This is
+the **recommended default** for this API: no adapter, no entry-point change,
+predictable latency (no cold starts), and in-memory limits behave as written
+at the default single instance. Render and Railway are documented in detail
+below; the same commands apply to any host that gives you a build step,
+environment variables, and a start command (Fly.io, a plain VPS, bare metal —
+§9.2.4).
+
+#### 9.2.1 The traditional Node.js server model (shared by all Option B hosts)
+
+**No adaptation required.** Unlike Option A, nothing about the Express entry
+point changes: `src/server.ts` binds `process.env.PORT` (fallback `5000`) and
+serves indefinitely. You only supply config through environment variables
+(§4) and keep PostgreSQL reachable.
+
+| Purpose | Command | Why / caveats |
+|---|---|---|
+| Install + generate (build) | `npm install --legacy-peer-deps && npx prisma generate` | `--legacy-peer-deps` works around the `@types/express ^5` vs Express 4 peer skew. `prisma generate` is **mandatory** (blocker B4) — `tsc` alone ships no client. Until B2 is fixed this must be a **full** install (incl. devDependencies, where `@prisma/client` currently lives) |
+| Build | `npm run build` | `tsc` → `dist/`. Note the known duplicate output (`dist/src/**`, §15); verify `dist/server.js` exists after build |
+| Start | `node dist/server.js` | Identical to `npm start`. Binds the platform-injected `PORT` — never hardcode 5000 when the platform sets `PORT` |
+| Migrations (release step) | `npx prisma migrate deploy` | Run **before** the new process serves traffic, with the **direct** `DATABASE_URL`, per §6.3. Never put it in the start command |
+
+- **Environment variables:** set the §4 contract in the platform's env UI —
+  `DATABASE_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`,
+  `NODE_ENV=production` minimum; copy the same JWT secrets as production
+  (§4.3 — regenerating per platform invalidates every session). `PORT` is
+  injected by Render/Railway; leave it to the platform.
+- **Health checks:** point the platform's health-check setting at
+  `GET /api/v1/health`. Caveat: the endpoint is app-only (no DB probe, §10) —
+  adequate as a **liveness** check; do not treat a green check as proof the
+  database path works (smoke per §11 after deploy).
+- **TLS:** Render/Railway terminate HTTPS on assigned/custom domains
+  automatically; no certificates to manage. Self-hosted/Docker stays §8.
+
+#### 9.2.2 Render
+
+1. **New Web Service** from the GitHub repo (Root Directory `.`, Runtime
+   **Node**). Alternatively use **Docker** and the corrected Dockerfile
+   (§7.1) if you prefer image-based deploys — the rest of this section is
+   unchanged.
+2. **Build Command:** `npm install --legacy-peer-deps && npx prisma generate && npm run build`
+   **Start Command:** `node dist/server.js`
+   Pin Node 20+ (via `engines`/`.nvmrc` or `NODE_VERSION`) so local and
+   build versions match.
+3. **Environment variables:** add the §4 variables as secrets
+   (`DATABASE_URL`, both JWT secrets, `NODE_ENV=production`). Do not set
+   `PORT` — Render injects it and the app honors it.
+4. **PostgreSQL:** add a Render PostgreSQL database (or point at external
+   PG16). Use its **internal** connection string for the app and the
+   **external/direct** string for migrations run from your machine (§6.3).
+5. **Health check:** Settings → **Health Check Path** = `/api/v1/health`.
+6. **Migrations:** use the plan's pre-deploy/release command if available —
+   `npx prisma migrate deploy` with the direct URL (§6.3 sequence: backup →
+   migrate → deploy → smoke §11). Requires the `prisma` CLI present at that
+   stage (full install, §9.2.1).
+7. **Caveats:** keep **one instance** until the shared-store rate limiter
+   exists (B7 — replicas multiply the in-memory budget just like serverless
+   instances, §9.1.5); avoid free/ephemeral tiers for production (spin-down
+   causes cold starts and can drop in-flight OTP flows mid-verify).
+
+#### 9.2.3 Railway
+
+1. **New Project → Deploy from GitHub repo** (or `railway link` for an
+   existing checkout). Railway detects Node/Nixpacks; override explicitly:
+2. **Build Command:** `npm install --legacy-peer-deps && npx prisma generate && npm run build`
+   **Start Command:** `node dist/server.js`
+   (Equivalent to the repo's `npm start`; explicit values survive detection
+   changes.) Pin Node 20+ via `engines`/`.nvmrc` or the service's Node
+   version setting.
+3. **Environment variables:** set the §4 contract as project/service
+   variables (`DATABASE_URL`, both JWT secrets, `NODE_ENV=production`).
+   Railway injects `PORT` — leave it unset in your variables.
+4. **PostgreSQL:** add a Railway PostgreSQL service. The app uses the
+   **internal** `DATABASE_URL` reference; run migrations (§6.3) with the
+   **public/direct** URL (e.g. `railway run npx prisma migrate deploy`
+   from a linked checkout, or a release command) — never against the pooled
+   or start-command path.
+5. **Healthcheck:** service Settings → **Healthcheck Path** = `/api/v1/health`.
+   HTTPS is automatic on the assigned `*.up.railway.app` domain or your
+   custom domain.
+6. **Caveats:** same as Render — **one replica** until B7's shared limiter
+   lands; the filesystem is ephemeral (fine: this app stores nothing on
+   disk); keep the app service and PostgreSQL in the same region/location
+   to bound query latency.
+
+#### 9.2.4 Docker + VPS and bare metal (self-hosted Option B)
+
+Unchanged from the established self-host path:
+
+- **Docker + VPS (recommended self-host):** §7 compose + §8 Caddy/Nginx on
+  one host — simplest ops story for this API's size. Bind the app to
+  `127.0.0.1:5000`; PostgreSQL/Redis reachable only on the compose network.
+- **Render / Railway / Fly.io via Docker image:** build the corrected
+  Dockerfile (§7.1) instead of the native commands above; §4 env as
+  platform secrets (honor the injected `PORT`); `prisma migrate deploy` as
+  the release/pre-deploy command (§6.3); platform Postgres (direct URL for
+  migrations, pooled URL for the app if offered) and platform TLS.
+- **Bare-metal Node (no Docker):** Node 20 + local/managed PG16 →
+  `npm ci --legacy-peer-deps` (full install, incl. devDeps for `prisma`),
+  `npx prisma generate && npx prisma migrate deploy`, `npm run build`, run
+  `node dist/server.js` under systemd or PM2 with `NODE_ENV=production` and
+  the §4 env in an `EnvironmentFile` (`chmod 600`). Put §8 in front.
+
+Shared rules for every Option B target: env per §4, migrations per §6.3
+(backup → `migrate deploy` with direct URL → deploy image/process → smoke per
+§11), TLS per §8 or platform TLS, secrets via the platform store — never
+committed. Choose Option A (§9.1) only when the §9.1.5 prerequisites (pooled
+DB, global rate limiting, JSON logging) are implemented.
 
 ---
 
