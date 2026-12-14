@@ -34,6 +34,10 @@ docker compose up --build
 
 Backend runs on port 5000.
 
+## Deployment
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete deployment documentation (environment variables, local and Docker deployment, database migrations, live API reference, and production hardening checklist).
+
 ## Tests
 
 ```bash
