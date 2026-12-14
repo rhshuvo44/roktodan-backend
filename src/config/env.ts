@@ -13,7 +13,7 @@ const envSchema = z.object({
   OTP_RESEND_COOLDOWN: z.string().default('60s'),
   SMS_PROVIDER: z.string().default('dev'),
   SMS_API_KEY: z.string().optional(),
-  REDIS_URL: z.string().default('redis://localhost:6379'),
+  ROKTODAN_REDIS_URL: z.string(),
   WEB_ORIGIN: z.string().default('http://localhost:3000'),
   MOBILE_APP_SCHEME: z.string().default('roktodan'),
   NODE_ENV: z.string().default('development'),
