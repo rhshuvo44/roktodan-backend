@@ -1,3 +1,4 @@
-# Documentation
+# Documentation Index
 
-- [Brand Rules](docs/BRAND_RULES.md) — Shared brand identity and developer constraints.
+- [Brand Rules](BRAND_RULES.md) — Shared brand identity and developer constraints.
+- [Layered Architecture Plan](superpowers/plans/2026-12-14-layered-architecture-plan.md) — Modular architecture upgrade plan.

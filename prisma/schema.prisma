@@ -1,0 +1,114 @@
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum Role {
+  USER
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum PreferredLanguage {
+  BN
+  EN
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+  PREFER_NOT_TO_SAY
+}
+
+enum OtpPurpose {
+  REGISTRATION
+  LOGIN
+}
+
+model User {
+  id                String            @id @default(uuid())
+  phone             String            @unique
+  phoneVerifiedAt   DateTime?
+  role              Role              @default(USER)
+  status            UserStatus        @default(ACTIVE)
+  preferredLanguage PreferredLanguage @default(BN)
+  deletedAt         DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  profile           UserProfile?
+  refreshSessions   RefreshSession[]
+  auditEvents       AuthAuditEvent[]
+
+  @@index([status])
+  @@index([role])
+  @@index([deletedAt])
+}
+
+model UserProfile {
+  userId          String   @id
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName        String
+  profilePhotoUrl String?
+  dateOfBirth     DateTime?
+  gender          Gender?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([fullName])
+}
+
+model OtpChallenge {
+  id          String      @id @default(uuid())
+  phone       String
+  codeHash    String
+  purpose     OtpPurpose
+  expiresAt   DateTime
+  attempts    Int         @default(0)
+  verifiedAt  DateTime?
+  consumedAt  DateTime?
+  createdAt   DateTime    @default(now())
+
+  @@index([phone, createdAt])
+  @@index([phone, purpose])
+  @@index([expiresAt])
+}
+
+model RefreshSession {
+  id                   String    @id @default(uuid())
+  userId               String
+  user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash            String    @unique
+  expiresAt            DateTime
+  revokedAt            DateTime?
+  replacedBySessionId  String?
+  createdAt            DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+}
+
+model AuthAuditEvent {
+  id        String   @id @default(uuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  eventType String
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([eventType])
+  @@index([createdAt])
+}
